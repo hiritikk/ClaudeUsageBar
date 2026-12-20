@@ -317,6 +317,7 @@ struct AccountUsage: Identifiable {
     var seven: UsageWindow?
     var error: String?
     var expired = false
+    var duplicateOf: Account? = nil   // same Claude account as an earlier entry
     var id: String { account.id }
 }
 
@@ -377,7 +378,13 @@ final class UsageModel: ObservableObject {
         }
 
         // Leftover logins whose config folder is gone only show up if they still work.
-        accounts = results.filter { $0.account.known || $0.error == nil }
+        var kept = results.filter { $0.account.known || $0.error == nil }
+        var firstByIdentity: [String: Account] = [:]
+        for i in kept.indices {
+            guard let id = kept[i].account.identity else { continue }
+            if let first = firstByIdentity[id] { kept[i].duplicateOf = first } else { firstByIdentity[id] = kept[i].account }
+        }
+        accounts = kept
         hiddenCount = AccountFinder.hidden.count
         updated = Date()
         now = Date()
@@ -413,6 +420,10 @@ final class UsageModel: ObservableObject {
                 if ok || Date().timeIntervalSince(started) > 600 {
                     t.invalidate()
                     self.waitingForSignIn = false
+                    if let u = self.accounts.first(where: { $0.account.service == svc }), let dup = u.duplicateOf {
+                        self.notice = "You already have \(dup.label) here (\(AccountFinder.place(dup))). "
+                            + "The copy you just added is marked Duplicate; you can remove it."
+                    }
                 }
             }
         }
@@ -573,6 +584,13 @@ struct AccountSection: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
+                    if usage.duplicateOf != nil {
+                        Text("Duplicate")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.2), in: Capsule())
+                            .foregroundStyle(.orange)
+                    }
                     Spacer()
                     Menu {
                         Button("Sign in again…") { model.signIn(configDir: usage.account.configDir) }
@@ -590,7 +608,12 @@ struct AccountSection: View {
                     .fixedSize()
                 }
             }
-            if let e = usage.error {
+            if let dup = usage.duplicateOf {
+                Text("Same Claude account as \(AccountFinder.place(dup)), so it's left out of the menu bar.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button(usage.account.managed ? "Remove duplicate" : "Hide duplicate") { model.remove(usage.account) }
+                    .controlSize(.small)
+            } else if let e = usage.error {
                 Text(e).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                 if usage.expired && usage.account.known {
                     Button("Sign in again…") { model.signIn(configDir: usage.account.configDir) }
@@ -675,7 +698,7 @@ struct ClaudeUsageBarApp: App {
         MenuBarExtra {
             PanelView(model: model)
         } label: {
-            Image(nsImage: menuBarImage(model.accounts))
+            Image(nsImage: menuBarImage(model.accounts.filter { $0.duplicateOf == nil }))
         }
         .menuBarExtraStyle(.window)
     }
