@@ -29,7 +29,7 @@ enum UsageError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noLogin: return "No Claude Code login found. Run `claude` and sign in."
-        case .expired: return "Login expired. Open Claude Code once to refresh it."
+        case .expired: return "Login expired. Open Claude Code with this account once to refresh it."
         case .http(let c): return "Usage request failed (HTTP \(c))."
         case .bad: return "Unexpected response from the usage endpoint."
         }
