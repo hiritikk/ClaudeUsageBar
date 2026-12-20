@@ -28,8 +28,12 @@ struct UsageResponse: Decodable {
 
 enum UsageError: LocalizedError {
     case noLogin, expired, http(Int), bad
+    case rateLimited(until: Date)   // HTTP 429: Anthropic asks us to wait (Retry-After)
     var errorDescription: String? {
         switch self {
+        case .rateLimited(let until):
+            let f = DateFormatter(); f.timeStyle = .short
+            return "Anthropic is limiting usage checks. Trying again at \(f.string(from: until))."
         case .noLogin: return "No Claude Code login found. Run `claude` and sign in."
         case .expired: return "Login expired. Open Claude Code with this account once to refresh it."
         case .http(let c): return "Usage request failed (HTTP \(c))."
@@ -293,6 +297,11 @@ enum UsageClient {
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 { throw UsageError.expired }
+        if code == 429 {
+            // Honour Retry-After: asking again sooner only extends the block.
+            let wait = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? 300
+            throw UsageError.rateLimited(until: Date().addingTimeInterval(max(wait, 60)))
+        }
         guard code == 200 else { throw UsageError.http(code) }
         guard let r = try? JSONDecoder().decode(UsageResponse.self, from: data) else { throw UsageError.bad }
         return r
@@ -317,6 +326,8 @@ struct AccountUsage: Identifiable {
     var seven: UsageWindow?
     var error: String?
     var expired = false
+    var retryAt: Date? = nil          // set on a 429
+    var note: String? = nil           // soft warning under numbers kept from the last check
     var duplicateOf: Account? = nil   // same Claude account as an earlier entry
     var id: String { account.id }
 }
@@ -342,6 +353,10 @@ final class UsageModel: ObservableObject {
 
     private var timers: [Timer] = []
     private var signInPoll: Timer?
+    /// From a 429's Retry-After: no request goes out before it.
+    private var blockedUntil: Date?
+    private var retryTimer: Timer?
+    private var lastResetRefresh: Date?
 
     init() {
         Task { await refresh() }
@@ -354,7 +369,13 @@ final class UsageModel: ObservableObject {
                 self.now = Date()
                 // Past a 5-hour reset? Fetch fresh numbers.
                 let passed = self.accounts.contains { ($0.five?.resetDate).map { $0 < self.now } ?? false }
-                if passed, !self.loading { await self.refresh() }
+                // At most once per 5 minutes: if the API keeps a stale reset time, this would
+                // otherwise fire every 30 seconds and get us rate limited.
+                let recent = self.lastResetRefresh.map { self.now.timeIntervalSince($0) < 300 } ?? false
+                if passed, !recent, !self.loading {
+                    self.lastResetRefresh = self.now
+                    await self.refresh()
+                }
             }
         })
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -364,11 +385,12 @@ final class UsageModel: ObservableObject {
 
     func refresh() async {
         if loading { return }
+        if let until = blockedUntil, until > Date() { return }
         loading = true
         defer { loading = false }
         let found = await Task.detached { AccountFinder.find() }.value
 
-        let results = await withTaskGroup(of: (Int, AccountUsage).self) { group in
+        var results = await withTaskGroup(of: (Int, AccountUsage).self) { group in
             for (i, acct) in found.enumerated() {
                 group.addTask {
                     do {
@@ -377,6 +399,7 @@ final class UsageModel: ObservableObject {
                     } catch {
                         var u = AccountUsage(account: acct, error: error.localizedDescription)
                         if case UsageError.expired = error { u.expired = true }
+                        if case let UsageError.rateLimited(until) = error { u.retryAt = until }
                         return (i, u)
                     }
                 }
@@ -384,6 +407,26 @@ final class UsageModel: ObservableObject {
             var out: [(Int, AccountUsage)] = []
             for await r in group { out.append(r) }
             return out.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+
+        // Rate limited: keep the last good numbers, mark them, and retry when Anthropic says.
+        var retryAt: Date?
+        for i in results.indices {
+            guard let until = results[i].retryAt else { continue }
+            retryAt = max(retryAt ?? until, until)
+            if let old = accounts.first(where: { $0.id == results[i].id }), old.five != nil || old.seven != nil {
+                results[i].five = old.five
+                results[i].seven = old.seven
+                results[i].note = results[i].error
+                results[i].error = nil
+            }
+        }
+        blockedUntil = retryAt
+        retryTimer?.invalidate()
+        if let at = retryAt {
+            retryTimer = Timer.scheduledTimer(withTimeInterval: at.timeIntervalSinceNow + 1, repeats: false) { [weak self] _ in
+                Task { await self?.refresh() }
+            }
         }
 
         // Leftover logins whose config folder is gone only show up if they still work.
@@ -631,6 +674,9 @@ struct AccountSection: View {
             } else {
                 WindowRow(title: "5-hour session", window: usage.five, now: model.now, withDay: false)
                 WindowRow(title: "7-day limit", window: usage.seven, now: model.now, withDay: true)
+                if let n = usage.note {
+                    Text(n).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
