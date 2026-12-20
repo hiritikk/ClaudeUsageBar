@@ -226,6 +226,36 @@ enum ClaudeCLI {
         guard let path else { return }
         run(path, ["auth", "status", "--json"], env: env(configDir), timeout: 30)
     }
+
+    static func logout(configDir: String) {
+        guard let path else { return }
+        run(path, ["auth", "logout"], env: env(configDir), timeout: 30)
+    }
+
+    /// Opens Terminal running Claude Code's own sign-in for `configDir`.
+    static func openLogin(configDir: String?) -> Bool {
+        guard let path else { return false }
+        func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        var script = "#!/bin/zsh\nclear\n"
+        if let configDir { script += "export CLAUDE_CONFIG_DIR=\(q(configDir))\n" } else { script += "unset CLAUDE_CONFIG_DIR\n" }
+        script += """
+        echo "ClaudeUsageBar: sign in with the Claude account you want to add."
+        echo "Your browser will open. When it says you're signed in, come back here."
+        echo
+        \(q(path)) auth login --claudeai
+        echo
+        echo "All set. You can close this window; the menu bar updates in a few seconds."
+        rm -f "$0"
+
+        """
+        let file = AccountFinder.managedRoot + "/../signin-\(UUID().uuidString.prefix(8)).command"
+        guard FileManager.default.createFile(atPath: file, contents: Data(script.utf8),
+                                             attributes: [.posixPermissions: 0o700]) else { return false }
+        let cfg = NSWorkspace.OpenConfiguration()
+        let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
+        NSWorkspace.shared.open([URL(fileURLWithPath: file)], withApplicationAt: terminal, configuration: cfg)
+        return true
+    }
 }
 
 // MARK: - Fetching
@@ -296,8 +326,12 @@ final class UsageModel: ObservableObject {
     @Published var updated: Date?
     @Published var now = Date()
     @Published var loading = false
+    @Published var waitingForSignIn = false
+    @Published var notice: String?
+    @Published var hiddenCount = AccountFinder.hidden.count
 
     private var timers: [Timer] = []
+    private var signInPoll: Timer?
 
     init() {
         Task { await refresh() }
@@ -344,8 +378,69 @@ final class UsageModel: ObservableObject {
 
         // Leftover logins whose config folder is gone only show up if they still work.
         accounts = results.filter { $0.account.known || $0.error == nil }
+        hiddenCount = AccountFinder.hidden.count
         updated = Date()
         now = Date()
+    }
+
+    /// Starts Claude Code's sign-in into a fresh folder, then watches for the new login.
+    func addAccount() {
+        let dir = AccountFinder.managedRoot + "/" + UUID().uuidString.prefix(8).lowercased()
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        signIn(configDir: dir)
+    }
+
+    func signIn(configDir: String?) {
+        guard ClaudeCLI.openLogin(configDir: configDir) else {
+            notice = "Couldn't find Claude Code. Install it first: claude.ai/download"
+            return
+        }
+        notice = nil
+        let svc = AccountFinder.service(forConfigDir: configDir)
+        var hidden = AccountFinder.hidden
+        hidden.remove(svc)
+        AccountFinder.hidden = hidden
+        waitingForSignIn = true
+        let started = Date()
+        signInPoll?.invalidate()
+        signInPoll = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] t in
+            Task { @MainActor in
+                guard let self else { return t.invalidate() }
+                let done = AccountFinder.services().contains(svc)
+                    && self.accounts.first(where: { $0.account.service == svc })?.expired != true
+                if done { await self.refresh() }
+                let ok = self.accounts.contains { $0.account.service == svc && $0.error == nil }
+                if ok || Date().timeIntervalSince(started) > 600 {
+                    t.invalidate()
+                    self.waitingForSignIn = false
+                }
+            }
+        }
+    }
+
+    func remove(_ a: Account) {
+        notice = nil
+        guard a.managed, let dir = a.configDir else { return hide(a) }
+        Task {
+            await Task.detached {
+                ClaudeCLI.logout(configDir: dir)
+                try? FileManager.default.removeItem(atPath: dir)
+            }.value
+            await refresh()
+        }
+    }
+
+    func hide(_ a: Account) {
+        notice = nil
+        AccountFinder.hidden.insert(a.service)
+        accounts.removeAll { $0.id == a.id }
+        hiddenCount = AccountFinder.hidden.count
+    }
+
+    func showHidden() {
+        AccountFinder.hidden = []
+        hiddenCount = 0
+        Task { await refresh() }
     }
 }
 
@@ -478,10 +573,29 @@ struct AccountSection: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Menu {
+                        Button("Sign in again…") { model.signIn(configDir: usage.account.configDir) }
+                            .disabled(!usage.account.known)
+                        if usage.account.managed {
+                            Button("Remove account", role: .destructive) { model.remove(usage.account) }
+                        } else {
+                            Button("Hide from menu bar") { model.hide(usage.account) }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
                 }
             }
             if let e = usage.error {
                 Text(e).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                if usage.expired && usage.account.known {
+                    Button("Sign in again…") { model.signIn(configDir: usage.account.configDir) }
+                        .controlSize(.small)
+                }
             } else {
                 WindowRow(title: "5-hour session", window: usage.five, now: model.now, withDay: false)
                 WindowRow(title: "7-day limit", window: usage.seven, now: model.now, withDay: true)
@@ -499,7 +613,7 @@ struct PanelView: View {
             Text("Claude usage").font(.title3.weight(.semibold))
 
             if model.accounts.isEmpty {
-                Text(model.loading ? "Loading…" : "No Claude Code login found. Run `claude` and sign in.")
+                Text(model.loading ? "Loading…" : "No Claude accounts yet. Add one below.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(Array(model.accounts.enumerated()), id: \.element.id) { i, usage in
@@ -507,12 +621,24 @@ struct PanelView: View {
                 AccountSection(model: model, usage: usage, showHeader: true)
             }
 
+            if let n = model.notice {
+                Text(n).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+
             Divider()
             HStack {
-                if let u = model.updated {
-                    Text("Updated \(clock(u, withDay: false))").font(.caption).foregroundStyle(.secondary)
+                Button {
+                    model.addAccount()
+                } label: {
+                    Label(model.waitingForSignIn ? "Waiting for sign-in…" : "Add account", systemImage: "plus")
                 }
+                .buttonStyle(.borderless)
+                .disabled(model.waitingForSignIn)
                 Spacer()
+                if let u = model.updated {
+                    Text(clock(u, withDay: false)).font(.caption).foregroundStyle(.secondary)
+                        .help("Last updated")
+                }
                 Button {
                     Task { await model.refresh() }
                 } label: {
@@ -529,6 +655,10 @@ struct PanelView: View {
                         catch { launchAtLogin = SMAppService.mainApp.status == .enabled }
                     }
                 Spacer()
+                if model.hiddenCount > 0 {
+                    Button("Show \(model.hiddenCount) hidden") { model.showHidden() }
+                        .buttonStyle(.borderless).font(.caption)
+                }
                 Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.borderless).font(.caption)
             }
         }
