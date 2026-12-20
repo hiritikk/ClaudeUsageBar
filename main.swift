@@ -328,7 +328,16 @@ final class UsageModel: ObservableObject {
     @Published var now = Date()
     @Published var loading = false
     @Published var waitingForSignIn = false
-    @Published var notice: String?
+    @Published var notice: String? {
+        didSet {
+            noticeTimer?.invalidate()
+            guard notice != nil else { return }
+            noticeTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
+                Task { @MainActor in self?.notice = nil }
+            }
+        }
+    }
+    private var noticeTimer: Timer?
     @Published var hiddenCount = AccountFinder.hidden.count
 
     private var timers: [Timer] = []
@@ -645,7 +654,12 @@ struct PanelView: View {
             }
 
             if let n = model.notice {
-                Text(n).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .top, spacing: 6) {
+                    Text(n).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button { model.notice = nil } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless).foregroundStyle(.secondary).help("Dismiss")
+                }
             }
 
             Divider()
