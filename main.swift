@@ -39,12 +39,12 @@ enum UsageError: LocalizedError {
 // MARK: - Fetching
 
 enum UsageClient {
-    /// Reads Claude Code's OAuth token from the login Keychain via /usr/bin/security,
-    /// which Claude Code itself uses, so macOS doesn't prompt for every rebuild.
-    static func token() throws -> String {
+    /// Reads the OAuth token via /usr/bin/security, which Claude Code itself uses,
+    /// so macOS doesn't prompt again after every rebuild.
+    static func token(service: String) throws -> String {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
+        p.arguments = ["find-generic-password", "-s", service, "-w"]
         let out = Pipe()
         p.standardOutput = out
         p.standardError = Pipe()
@@ -61,8 +61,8 @@ enum UsageClient {
         return tok
     }
 
-    static func fetch() async throws -> UsageResponse {
-        let tok = try await Task.detached { try token() }.value
+    static func fetch(service: String = "Claude Code-credentials") async throws -> UsageResponse {
+        let tok = try await Task.detached { try token(service: service) }.value
         var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
         req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
