@@ -1,18 +1,16 @@
 # ClaudeUsageBar
 
-A tiny native macOS menu bar app that shows your Claude plan usage: the **5-hour session** and **7-day** limits, with gauges and reset times.
+I kept getting rate limited by Claude in the middle of things, and running `/usage` every twenty minutes got old fast. So I put it in the menu bar.
 
-- Menu bar: a double-ring gauge (outer = 5-hour, inner = 7-day) plus your 5-hour percentage
-- Click for details: percentage, "resets in" countdown, and reset clock time for each window
-- Colors go green → orange (70%) → red (90%)
-- Refreshes every 5 minutes, on wake, and right after a reset; optional launch at login
-- Single Swift file, no dependencies, uses next to no CPU or battery
+ClaudeUsageBar shows your 5-hour and 7-day limits as two small rings next to the clock. The outer ring is the 5-hour window and the inner one is the week. Your 5-hour number sits beside it. Green means you're fine, orange starts at 70%, and red at 90% means you should probably wrap up whatever you're doing.
 
-## Requirements
+Click it and you get both gauges, how long until each one resets, and the actual time it resets ("Tue 9:00 AM"), so you can plan around it.
 
-- macOS 14 (Sonoma) or later
-- Xcode or the Command Line Tools (`xcode-select --install`)
-- [Claude Code](https://docs.claude.com/en/docs/claude-code) installed and signed in with a Claude subscription (Pro/Max)
+It's one Swift file with no dependencies. It checks every 5 minutes, when your Mac wakes up, and right after a reset. The rest of the time it sits there at 0% CPU, so your battery won't notice.
+
+## What you need
+
+macOS 14 or newer, the Xcode command line tools (`xcode-select --install`), and [Claude Code](https://docs.claude.com/en/docs/claude-code) signed in with a Pro or Max plan.
 
 ## Install
 
@@ -23,14 +21,16 @@ cd ClaudeUsageBar
 open ~/Applications/ClaudeUsageBar.app
 ```
 
-If macOS asks for Keychain access, click **Always Allow**. Tick **Launch at login** in the panel to start it automatically.
+macOS might ask about Keychain access the first time. Click Always Allow. If you want it there every time you log in, tick "Launch at login" in the panel.
 
-## How it works
+## How it gets your numbers
 
-The app reads the OAuth token that Claude Code already stores in your login Keychain (`Claude Code-credentials`) and calls the same usage endpoint Claude Code uses for `/usage`. The token never leaves your Mac except to go to `api.anthropic.com`. The app never refreshes the token itself (that could sign Claude Code out); if the login has expired, it asks you to open Claude Code.
+Claude Code already keeps a login token in your Keychain. The app borrows it and asks Anthropic's usage endpoint, the same one behind `/usage`. Your token goes to `api.anthropic.com` and nowhere else.
 
-> **Note:** This is an unofficial project, not affiliated with Anthropic. It relies on an undocumented endpoint that may change.
+The app never refreshes the token itself, because doing that can quietly sign Claude Code out. If the login expires, the app tells you, and opening Claude Code once fixes it.
+
+One caveat: Anthropic doesn't document that endpoint, and this isn't an Anthropic project. If they change the endpoint, this breaks until someone patches it. PRs welcome.
 
 ## License
 
-MIT
+MIT. Do whatever you want with it.
