@@ -1,5 +1,7 @@
 import SwiftUI
 import AppKit
+import CryptoKit
+import Security
 import ServiceManagement
 
 // MARK: - API model
@@ -36,6 +38,196 @@ enum UsageError: LocalizedError {
     }
 }
 
+// MARK: - Accounts
+
+/// One Claude Code login. Claude Code stores the default login under the Keychain service
+/// "Claude Code-credentials", and logins made with CLAUDE_CONFIG_DIR under
+/// "Claude Code-credentials-<first 8 hex of sha256(config dir path)>".
+struct Account: Identifiable, Hashable {
+    let service: String
+    let label: String
+    let configDir: String?  // nil = Claude Code's default (~/.claude)
+    let known: Bool         // we know its config folder
+    let managed: Bool       // added from this app (lives in Application Support)
+    var identity: String? = nil  // accountUuid + organizationUuid, when Claude Code saved them
+    var org: String? = nil
+    var id: String { service }
+}
+
+enum AccountFinder {
+    static let base = "Claude Code-credentials"
+    static let hiddenKey = "hiddenServices"
+
+    static var home: String { FileManager.default.homeDirectoryForCurrentUser.path }
+
+    /// Folders for accounts added from the app.
+    static var managedRoot: String {
+        let p = home + "/Library/Application Support/ClaudeUsageBar/accounts"
+        try? FileManager.default.createDirectory(atPath: p, withIntermediateDirectories: true)
+        return p
+    }
+
+    static var hidden: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: hiddenKey) ?? []) }
+        set { UserDefaults.standard.set(Array(newValue), forKey: hiddenKey) }
+    }
+
+    static func service(forConfigDir dir: String?) -> String {
+        guard let dir else { return base }
+        return base + "-" + hash8(dir)
+    }
+
+    static func find() -> [Account] {
+        let fm = FileManager.default
+        let svcs = Set(services())
+
+        // Config folders we can see, keyed by the suffix Claude Code would use for them.
+        var dirs: [String: (path: String, managed: Bool)] = [:]
+        if let names = try? fm.contentsOfDirectory(atPath: home) {
+            for n in names where n.hasPrefix(".claude") {
+                let p = home + "/" + n
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue, p != home + "/.claude" {
+                    dirs[hash8(p)] = (p, false)
+                }
+            }
+        }
+        let root = managedRoot
+        for n in (try? fm.contentsOfDirectory(atPath: root)) ?? [] {
+            let p = root + "/" + n
+            let svc = service(forConfigDir: p)
+            if svcs.contains(svc) {
+                dirs[hash8(p)] = (p, true)
+            } else if let made = (try? fm.attributesOfItem(atPath: p))?[.creationDate] as? Date,
+                      made < Date().addingTimeInterval(-15 * 60) {
+                try? fm.removeItem(atPath: p)   // a sign-in that was never finished
+            }
+        }
+
+        let hidden = self.hidden
+        var accounts: [Account] = []
+        for svc in svcs where !hidden.contains(svc) {
+            if svc == base {
+                let info = accountInfo(configFile: home + "/.claude.json")
+                accounts.append(Account(service: svc, label: info.name ?? "Default", configDir: nil,
+                                        known: true, managed: false, identity: info.identity, org: info.org))
+            } else {
+                let suffix = String(svc.dropFirst(base.count + 1))
+                if let d = dirs[suffix] {
+                    let info = accountInfo(configFile: d.path + "/.claude.json")
+                    let name = info.name ?? (d.managed ? "New account" : (d.path as NSString).lastPathComponent)
+                    accounts.append(Account(service: svc, label: name, configDir: d.path, known: true,
+                                            managed: d.managed, identity: info.identity, org: info.org))
+                } else {
+                    accounts.append(Account(service: svc, label: "Account \(suffix)", configDir: nil, known: false, managed: false))
+                }
+            }
+        }
+        // Default first, then your own logins, then ones added here.
+        accounts.sort { a, b in
+            if a.service == base { return true }
+            if b.service == base { return false }
+            if a.managed != b.managed { return !a.managed }
+            return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending
+        }
+        // Same email in different organizations: add the org so they can be told apart.
+        let byLabel = Dictionary(grouping: accounts, by: \.label)
+        return accounts.map { a in
+            let orgs = Set(byLabel[a.label, default: []].compactMap(\.org))
+            guard orgs.count > 1, let org = a.org else { return a }
+            return Account(service: a.service, label: "\(a.label) · \(org)", configDir: a.configDir,
+                        known: a.known, managed: a.managed, identity: a.identity, org: a.org)
+        }
+    }
+
+    /// Keychain service names only; reading attributes doesn't touch the secrets.
+    static func services() -> [String] {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true,
+        ]
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
+              let items = out as? [[String: Any]] else { return [base] }
+        let names = items.compactMap { $0[kSecAttrService as String] as? String }
+            .filter { $0 == base || $0.hasPrefix(base + "-") }
+        return Array(Set(names))
+    }
+
+    static func hash8(_ path: String) -> String {
+        SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined().prefix(8).description
+    }
+
+    static func accountInfo(configFile: String) -> (name: String?, identity: String?, org: String?) {
+        guard let data = FileManager.default.contents(atPath: configFile),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let acct = obj["oauthAccount"] as? [String: Any] else { return (nil, nil, nil) }
+        let name = (acct["emailAddress"] as? String) ?? (acct["displayName"] as? String)
+        var identity: String?
+        if let user = acct["accountUuid"] as? String {
+            identity = user + "/" + ((acct["organizationUuid"] as? String) ?? "")
+        }
+        return (name, identity, acct["organizationName"] as? String)
+    }
+
+    /// "~/.claude-b" style name for where a login lives.
+    static func place(_ a: Account) -> String {
+        guard let dir = a.configDir else { return "Claude Code (~/.claude)" }
+        if a.managed { return "added in this app" }
+        return dir.replacingOccurrences(of: home, with: "~")
+    }
+}
+
+// MARK: - Claude Code CLI
+
+enum ClaudeCLI {
+    /// GUI apps don't get your shell's PATH, so look in the usual install spots first.
+    static let path: String? = {
+        let home = AccountFinder.home
+        let candidates = [
+            home + "/.local/bin/claude", home + "/.claude/local/claude",
+            "/opt/homebrew/bin/claude", "/usr/local/bin/claude", home + "/.npm-global/bin/claude",
+        ]
+        if let hit = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) { return hit }
+        let out = run("/bin/zsh", ["-lc", "command -v claude"], env: [:], timeout: 10)
+        let p = out?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return p.hasPrefix("/") ? p : nil
+    }()
+
+    @discardableResult
+    static func run(_ exe: String, _ args: [String], env: [String: String], timeout: TimeInterval) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        var e = ProcessInfo.processInfo.environment
+        e.removeValue(forKey: "CLAUDE_CONFIG_DIR")
+        env.forEach { e[$0.key] = $0.value }
+        p.environment = e
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = Pipe()
+        p.standardInput = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        killer.cancel()
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func env(_ configDir: String?) -> [String: String] {
+        configDir.map { ["CLAUDE_CONFIG_DIR": $0] } ?? [:]
+    }
+
+    /// Asking Claude Code for its auth status lets it renew an expired access token.
+    static func nudge(configDir: String?) {
+        guard let path else { return }
+        run(path, ["auth", "status", "--json"], env: env(configDir), timeout: 30)
+    }
+}
+
 // MARK: - Fetching
 
 enum UsageClient {
@@ -61,7 +253,7 @@ enum UsageClient {
         return tok
     }
 
-    static func fetch(service: String = "Claude Code-credentials") async throws -> UsageResponse {
+    static func fetch(service: String) async throws -> UsageResponse {
         let tok = try await Task.detached { try token(service: service) }.value
         var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
         req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
@@ -75,15 +267,32 @@ enum UsageClient {
         guard let r = try? JSONDecoder().decode(UsageResponse.self, from: data) else { throw UsageError.bad }
         return r
     }
+
+    /// Fetch; if the token has expired, let Claude Code renew it and try once more.
+    static func fetch(account: Account) async throws -> UsageResponse {
+        do {
+            return try await fetch(service: account.service)
+        } catch UsageError.expired where account.known {
+            await Task.detached { ClaudeCLI.nudge(configDir: account.configDir) }.value
+            return try await fetch(service: account.service)
+        }
+    }
 }
 
 // MARK: - State
 
+struct AccountUsage: Identifiable {
+    let account: Account
+    var five: UsageWindow?
+    var seven: UsageWindow?
+    var error: String?
+    var expired = false
+    var id: String { account.id }
+}
+
 @MainActor
 final class UsageModel: ObservableObject {
-    @Published var five: UsageWindow?
-    @Published var seven: UsageWindow?
-    @Published var error: String?
+    @Published var accounts: [AccountUsage] = []
     @Published var updated: Date?
     @Published var now = Date()
     @Published var loading = false
@@ -99,8 +308,9 @@ final class UsageModel: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.now = Date()
-                // Past a reset time? Fetch fresh numbers.
-                if let d = self.five?.resetDate, d < self.now, !self.loading { await self.refresh() }
+                // Past a 5-hour reset? Fetch fresh numbers.
+                let passed = self.accounts.contains { ($0.five?.resetDate).map { $0 < self.now } ?? false }
+                if passed, !self.loading { await self.refresh() }
             }
         })
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -109,17 +319,32 @@ final class UsageModel: ObservableObject {
     }
 
     func refresh() async {
+        if loading { return }
         loading = true
         defer { loading = false }
-        do {
-            let r = try await UsageClient.fetch()
-            five = r.five_hour
-            seven = r.seven_day
-            error = nil
-            updated = Date()
-        } catch {
-            self.error = error.localizedDescription
+        let found = await Task.detached { AccountFinder.find() }.value
+
+        let results = await withTaskGroup(of: (Int, AccountUsage).self) { group in
+            for (i, acct) in found.enumerated() {
+                group.addTask {
+                    do {
+                        let r = try await UsageClient.fetch(account: acct)
+                        return (i, AccountUsage(account: acct, five: r.five_hour, seven: r.seven_day))
+                    } catch {
+                        var u = AccountUsage(account: acct, error: error.localizedDescription)
+                        if case UsageError.expired = error { u.expired = true }
+                        return (i, u)
+                    }
+                }
+            }
+            var out: [(Int, AccountUsage)] = []
+            for await r in group { out.append(r) }
+            return out.sorted { $0.0 < $1.0 }.map(\.1)
         }
+
+        // Leftover logins whose config folder is gone only show up if they still work.
+        accounts = results.filter { $0.account.known || $0.error == nil }
+        updated = Date()
         now = Date()
     }
 }
@@ -147,28 +372,55 @@ func clock(_ date: Date?, withDay: Bool) -> String {
     return f.string(from: date)
 }
 
-/// Menu bar icon: outer ring = 5-hour, inner ring = 7-day. Redrawn per appearance.
-func gaugeIcon(five: Double?, seven: Double?) -> NSImage {
-    let size = NSSize(width: 18, height: 18)
-    let img = NSImage(size: size, flipped: false) { rect in
-        let c = NSPoint(x: rect.midX, y: rect.midY)
-        func ring(radius: CGFloat, width: CGFloat, pct: Double?) {
-            let track = NSBezierPath()
-            track.appendArc(withCenter: c, radius: radius, startAngle: 0, endAngle: 360)
-            track.lineWidth = width
-            NSColor.labelColor.withAlphaComponent(0.22).setStroke()
-            track.stroke()
-            guard let pct, pct > 0 else { return }
-            let arc = NSBezierPath()
-            arc.appendArc(withCenter: c, radius: radius, startAngle: 90,
-                          endAngle: 90 - CGFloat(pct / 100) * 360, clockwise: true)
-            arc.lineWidth = width
-            arc.lineCapStyle = .round
-            levelColor(pct).setStroke()
-            arc.stroke()
+/// Draws a double ring (outer = 5-hour, inner = 7-day) centered at `c`.
+func drawRings(center c: NSPoint, five: Double?, seven: Double?) {
+    func ring(radius: CGFloat, width: CGFloat, pct: Double?) {
+        let track = NSBezierPath()
+        track.appendArc(withCenter: c, radius: radius, startAngle: 0, endAngle: 360)
+        track.lineWidth = width
+        NSColor.labelColor.withAlphaComponent(0.22).setStroke()
+        track.stroke()
+        guard let pct, pct > 0 else { return }
+        let arc = NSBezierPath()
+        arc.appendArc(withCenter: c, radius: radius, startAngle: 90,
+                      endAngle: 90 - CGFloat(pct / 100) * 360, clockwise: true)
+        arc.lineWidth = width
+        arc.lineCapStyle = .round
+        levelColor(pct).setStroke()
+        arc.stroke()
+    }
+    ring(radius: 7.5, width: 2.4, pct: five)
+    ring(radius: 3.6, width: 2.0, pct: seven)
+}
+
+/// The whole menu bar item as one image: a gauge and a percentage per account.
+/// (MenuBarExtra labels drop extra images, so it's drawn by hand.) Redrawn per appearance.
+func menuBarImage(_ accounts: [AccountUsage]) -> NSImage {
+    let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+    let items: [(Double?, Double?, String)] = accounts.isEmpty
+        ? [(nil, nil, "")]
+        : accounts.map { a in
+            let text = a.error != nil ? "!" : a.five.map { "\(Int($0.percent.rounded()))%" } ?? "–"
+            return (a.five?.percent, a.seven?.percent, text)
         }
-        ring(radius: 7.5, width: 2.4, pct: five)
-        ring(radius: 3.6, width: 2.0, pct: seven)
+
+    let ringW: CGFloat = 18, gap: CGFloat = 3, between: CGFloat = 9, height: CGFloat = 18
+    let attrs: [NSAttributedString.Key: Any] = [.font: font]
+    let widths = items.map { ringW + ($0.2.isEmpty ? 0 : gap + ($0.2 as NSString).size(withAttributes: attrs).width) }
+    let total = widths.reduce(0, +) + between * CGFloat(max(items.count - 1, 0))
+
+    let img = NSImage(size: NSSize(width: ceil(total), height: height), flipped: false) { rect in
+        var x: CGFloat = 0
+        let textAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor]
+        for (i, item) in items.enumerated() {
+            drawRings(center: NSPoint(x: x + ringW / 2, y: rect.midY), five: item.0, seven: item.1)
+            if !item.2.isEmpty {
+                let s = item.2 as NSString
+                let sz = s.size(withAttributes: textAttrs)
+                s.draw(at: NSPoint(x: x + ringW + gap, y: rect.midY - sz.height / 2), withAttributes: textAttrs)
+            }
+            x += widths[i] + between
+        }
         return true
     }
     img.isTemplate = false
@@ -213,6 +465,31 @@ struct WindowRow: View {
     }
 }
 
+struct AccountSection: View {
+    @ObservedObject var model: UsageModel
+    let usage: AccountUsage
+    let showHeader: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if showHeader {
+                HStack(spacing: 6) {
+                    Text(usage.account.label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+            }
+            if let e = usage.error {
+                Text(e).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            } else {
+                WindowRow(title: "5-hour session", window: usage.five, now: model.now, withDay: false)
+                WindowRow(title: "7-day limit", window: usage.seven, now: model.now, withDay: true)
+            }
+        }
+    }
+}
+
 struct PanelView: View {
     @ObservedObject var model: UsageModel
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -221,12 +498,13 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Claude usage").font(.title3.weight(.semibold))
 
-            WindowRow(title: "5-hour session", window: model.five, now: model.now, withDay: false)
-            Divider()
-            WindowRow(title: "7-day limit", window: model.seven, now: model.now, withDay: true)
-
-            if let e = model.error {
-                Text(e).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            if model.accounts.isEmpty {
+                Text(model.loading ? "Loading…" : "No Claude Code login found. Run `claude` and sign in.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(Array(model.accounts.enumerated()), id: \.element.id) { i, usage in
+                if i > 0 { Divider() }
+                AccountSection(model: model, usage: usage, showHeader: true)
             }
 
             Divider()
@@ -255,7 +533,7 @@ struct PanelView: View {
             }
         }
         .padding(16)
-        .frame(width: 280)
+        .frame(width: 300)
     }
 }
 
@@ -267,14 +545,7 @@ struct ClaudeUsageBarApp: App {
         MenuBarExtra {
             PanelView(model: model)
         } label: {
-            HStack(spacing: 4) {
-                Image(nsImage: gaugeIcon(five: model.five?.percent, seven: model.seven?.percent))
-                if let f = model.five {
-                    Text("\(Int(f.percent.rounded()))%").monospacedDigit()
-                } else if model.error != nil {
-                    Text("!")
-                }
-            }
+            Image(nsImage: menuBarImage(model.accounts))
         }
         .menuBarExtraStyle(.window)
     }
