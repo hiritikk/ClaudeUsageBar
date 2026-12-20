@@ -636,13 +636,32 @@ struct AccountSection: View {
     }
 }
 
+/// Deep night gradient with a warm glow up top and a violet one down low.
+struct PanelBackground: View {
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.11, green: 0.08, blue: 0.17),
+                                    Color(red: 0.03, green: 0.03, blue: 0.07)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            RadialGradient(colors: [Color(red: 0.93, green: 0.48, blue: 0.33).opacity(0.30), .clear],
+                           center: .topTrailing, startRadius: 0, endRadius: 230)
+            RadialGradient(colors: [Color(red: 0.45, green: 0.30, blue: 0.85).opacity(0.22), .clear],
+                           center: .bottomLeading, startRadius: 0, endRadius: 260)
+        }
+        .ignoresSafeArea()
+    }
+}
+
 struct PanelView: View {
     @ObservedObject var model: UsageModel
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Claude usage").font(.title3.weight(.semibold))
+            Text("Claude usage")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(LinearGradient(colors: [.white, Color(red: 0.98, green: 0.72, blue: 0.58)],
+                                                startPoint: .leading, endPoint: .trailing))
 
             if model.accounts.isEmpty {
                 Text(model.loading ? "Loading…" : "No Claude accounts yet. Add one below.")
@@ -701,6 +720,8 @@ struct PanelView: View {
         }
         .padding(16)
         .frame(width: 300)
+        .background { PanelBackground() }
+        .environment(\.colorScheme, .dark)
     }
 }
 
