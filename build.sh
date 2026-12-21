@@ -3,7 +3,8 @@
 set -e
 cd "$(dirname "$0")"
 APP="$HOME/Applications/ClaudeUsageBar.app"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14" main.swift -o "$APP/Contents/MacOS/ClaudeUsageBar"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -11,6 +12,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>
   <key>CFBundleName</key><string>ClaudeUsageBar</string>
   <key>CFBundleIdentifier</key><string>local.claudeusagebar</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleExecutable</key><string>ClaudeUsageBar</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
